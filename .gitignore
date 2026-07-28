@@ -12,12 +12,11 @@ out/
 *.tsbuildinfo
 *.log
 .DS_Store
-
+   
 .vscode/
 
 apps/docs/.source/
 garage/
-/docs/
 .env
 
 .opencode/
@@ -35,3 +34,7 @@ server/server
 .clawhip/
 
 openspec/
+
+# XEnsemble platform metadata - do not commit
+.agents/
+.xensemble/
