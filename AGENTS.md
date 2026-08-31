@@ -81,95 +81,102 @@ Multica is an AI-native task management platform — like Linear, but with AI ag
 
 ## Architecture
 
-**Go backend + standalone Next.js frontend.**
+**Go backend + frontend monorepo (pnpm workspaces + Turborepo) with shared packages.**
 
-- `server/` — Go backend (Chi router, sqlc for DB, gorilla/websocket for real-time)
-- `apps/web/` — Next.js 16 frontend (App Router) — self-contained, no shared package dependencies
-- `e2e/` — Playwright end-to-end tests
+- `server/` — Go backend (Chi router, sqlc for DB, gorilla/websocket for real-time), plus the `multica` CLI and daemon
+- `apps/web/` — Next.js 16 frontend (App Router)
+- `apps/desktop/` — Electron desktop app (electron-vite, react-router-dom)
+- `apps/docs/` — documentation site
+- `packages/core/` — headless business logic (API client, types, TanStack Query queries/mutations, zustand stores, i18n, platform adapters)
+- `packages/views/` — shared business pages/components (no `next/*`, no `react-router-dom`)
+- `packages/ui/` — atomic UI components (shadcn on Base UI), markdown rendering, design tokens
+- `packages/eslint-config/`, `packages/tsconfig/` — shared configuration
+- `e2e/` — Playwright end-to-end tests (`e2e/*.spec.ts`)
 - `scripts/` and root `Makefile` — local setup and verification
 
-### Web App Structure (`apps/web/`)
+### Frontend Structure
 
-The frontend uses a **feature-based architecture** with four layers:
+Shared packages export raw `.ts`/`.tsx` (internal-packages pattern) — the consuming app's bundler compiles them, so there is no build step for `core`/`views`/`ui`.
+
+Dependency direction: `apps/* → views → core + ui`. `core` and `ui` are independent of each other. Both apps consume the same views; app code only holds routing shells and platform wiring.
 
 ```
-apps/web/
-├── app/          # Routing layer (thin shells — import from features/)
-├── features/     # Business logic, organized by domain
-├── shared/       # Cross-feature utilities (api client, types, logger)
-├── test/         # Shared test utilities and setup
-├── public/       # Static assets
+packages/core/     # api/, types/, <domain>/{queries,mutations,store,ws-updaters}.ts,
+                   # realtime/, platform/ (storage + auth + navigation adapters), i18n/
+packages/views/    # issues/, my-issues/, projects/, inbox/, skills/, agents/, runtimes/,
+                   # groups/, chat/, search/, settings/, admin/, auth/, editor/, modals/, layout/
+packages/ui/       # components/ui/, components/common/, markdown/, hooks/, styles/
+apps/web/          # app/ (Next.js routes: (auth), (dashboard), (landing)), platform/, components/
+apps/desktop/      # src/main, src/preload, src/renderer (react-router-dom routes + platform/)
 ```
 
-**`app/`** — Next.js App Router pages. Route files should be thin: import and re-export from `features/`. Layout components and route-specific glue (redirects, auth guards) live here. Shared layout components (e.g. `app-sidebar`) stay in `app/(dashboard)/_components/`.
+**Package boundaries** — hard constraints:
 
-**`features/`** — Domain modules, each with its own components, hooks, stores, and config:
+- `packages/core/` — no react-dom, no `localStorage` (use the storage adapter), no `process.env`, no UI libraries. All shared zustand stores live here, including view-related ones (filters, view modes).
+- `packages/ui/` — no `@multica/core` imports (pure UI, no business logic).
+- `packages/views/` — no `next/*`, no `react-router-dom`, no stores. Route via `NavigationAdapter` / `useNavigation()` / `<AppLink>`.
+- `apps/web/platform/` — the only place for Next.js APIs (`next/navigation`).
+- `apps/desktop/src/renderer/src/platform/` — the only place for react-router-dom wiring.
 
-| Feature | Purpose | Exports |
-|---|---|---|
-| `features/auth/` | Authentication state | `useAuthStore`, `AuthInitializer` |
-| `features/workspace/` | Workspace, members, agents | `useWorkspaceStore`, `useActorName` |
-| `features/issues/` | Issue state, components, config | `useIssueStore`, icons, pickers, status/priority config |
-| `features/inbox/` | Inbox notification state | `useInboxStore` |
-| `features/realtime/` | WebSocket connection + sync | `WSProvider`, `useWSEvent`, `useRealtimeSync` |
-| `features/modals/` | Modal registry and state | Modal store and components |
-| `features/skills/` | Skill management | Skill components |
+**No duplication:** if the same logic would exist in both apps, extract it — headless logic to `packages/core/`, UI to `packages/views/`. Where the two apps need different behavior, add props/slots instead of copying the logic.
 
-**`shared/`** — Code used across multiple features:
-- `shared/api/` — `ApiClient` (REST) and `WSClient` (WebSocket) for backend communication, plus the `api` singleton.
-- `shared/types/` — Domain types (Issue, Agent, Workspace, etc.) and WebSocket event types.
-- `shared/logger.ts` — Logger utility.
+When adding a page: put the component in `packages/views/<domain>/`, then wire a route in `apps/web/app/` **and** in the desktop router.
+
+**pnpm catalog** — `pnpm-workspace.yaml` defines `catalog:` entries for version pinning. Shared deps (including test deps) must be added to the catalog and referenced as `catalog:`.
 
 ### State Management
 
-- **Zustand** for global client state — one store per feature domain (`features/auth/store.ts`, `features/workspace/store.ts`, `features/issues/store.ts`, `features/inbox/store.ts`).
-- **React Context** only for connection lifecycle (`WSProvider` in `features/realtime/`).
-- **Local `useState`** for component-scoped UI state (forms, modals, filters).
-- Do not use React Context for data that can be a zustand store.
+- **TanStack Query owns all server state.** Anything fetched from the API lives in the Query cache; WS events keep it fresh via invalidation. No polling, no `staleTime` workarounds.
+- **Zustand owns all client state** (selections, filters, drafts, modal state). Stores live in `packages/core/`, never in `packages/views/`.
+- **React Context** only for cross-cutting platform plumbing (`WorkspaceIdProvider`, `NavigationProvider`).
+- Auth and workspace stores are the only stores allowed to call `api.*` directly, since they must be ready before queries run.
 
-**Store conventions:**
-- One store per feature domain. Import via `useAuthStore(selector)` or `useWorkspaceStore(selector)`.
-- Stores must not call `useRouter` or any React hooks — keep navigation in components.
-- Cross-store reads use `useOtherStore.getState()` inside actions (not hooks).
-- Dependency direction: `workspace` → `auth`, `realtime` → `auth`, `issues` → `workspace`. Never reverse.
+**Hard rules:**
+
+- Never duplicate server data into zustand — the Query cache is the single source of truth.
+- Workspace-scoped queries must key on `wsId`, so workspace switching invalidates naturally.
+- Mutations are optimistic by default: apply locally, roll back on failure, invalidate on settle.
+- WS events invalidate queries; they never write to stores directly.
+- Persist user preferences and drafts; never persist ephemeral UI state or server data.
+- Zustand selectors must return stable references (select primitives separately or compare shallowly).
+- Hooks needing workspace context take `wsId` as a parameter instead of calling `useWorkspaceId()` internally.
 
 ### Import Aliases
 
-Use `@/` alias (maps to `apps/web/`):
-```typescript
-import { api } from "@/shared/api";
-import type { Issue } from "@/shared/types";
-import { useAuthStore } from "@/features/auth";
-import { useWorkspaceStore } from "@/features/workspace";
-import { useIssueStore } from "@/features/issues";
-import { useInboxStore } from "@/features/inbox";
-import { useWSEvent } from "@/features/realtime";
-import { StatusIcon } from "@/features/issues/components";
-```
+Cross-package imports use the package entry points; within a package use relative imports. `@/` maps to the app root inside `apps/web/`.
 
-Within a feature, use relative imports. Between features or to shared, use `@/`.
+```typescript
+import { api } from "@multica/core/api";
+import type { Issue } from "@multica/core/types";
+import { useAuthStore } from "@multica/core/auth";
+import { useWorkspaceStore } from "@multica/core/workspace";
+import { useWSEvent } from "@multica/core/realtime";
+import { StatusIcon } from "@multica/views/issues/components";
+import { Button } from "@multica/ui/components/ui/button";
+```
 
 ### Data Flow
 
 ```
-Browser → ApiClient (shared/api) → REST API (Chi handlers) → sqlc queries → PostgreSQL
-Browser ← WSClient (shared/api) ← WebSocket ← Hub.Broadcast() ← Handlers/TaskService
+Browser → ApiClient (@multica/core/api) → REST API (Chi handlers) → sqlc queries → PostgreSQL
+Browser ← WSClient (@multica/core/api) ← WebSocket ← Hub.Broadcast() ← Handlers / TaskService / events.Bus
+Daemon  → /api/daemon/* (claim task, start, progress, complete/fail, usage) → TaskService
 ```
 
 ### Backend Structure (`server/`)
 
-- **Entry points** (`cmd/`): `server` (HTTP API), `multica` (CLI — daemon, agent management, config), `migrate`
-- **Handlers** (`internal/handler/`): One file per domain (issue, comment, agent, auth, daemon, etc.). Each handler holds `Queries`, `DB`, `Hub`, and `TaskService`.
-- **Real-time** (`internal/realtime/`): Hub manages WebSocket clients. Server broadcasts events; inbound WS message routing is still TODO.
-- **Auth** (`internal/auth/` + `internal/middleware/`): JWT (HS256). Middleware sets `X-User-ID` and `X-User-Email` headers. Login creates user on-the-fly if not found.
-- **Task lifecycle** (`internal/service/task.go`): Orchestrates agent work — enqueue → claim → start → complete/fail. Syncs issue status automatically and broadcasts WS events at each transition.
-- **Agent SDK** (`pkg/agent/`): Unified `Backend` interface for executing prompts via Claude Code or Codex. Each backend spawns its CLI and streams results via `Session.Messages` + `Session.Result` channels.
-- **Daemon** (`internal/daemon/`): Local agent runtime — auto-detects available CLIs (claude, codex), registers runtimes, polls for tasks, routes by provider.
-- **CLI** (`internal/cli/`): Shared helpers for the `multica` CLI — API client, config management, output formatting.
-- **Events** (`internal/events/`): Internal event bus for decoupled communication between handlers and services.
-- **Logging** (`internal/logger/`): Structured logging via slog. `LOG_LEVEL` env var controls level (debug, info, warn, error).
-- **Database**: PostgreSQL with pgvector extension (`pgvector/pgvector:pg17`). sqlc generates Go code from SQL in `pkg/db/queries/` → `pkg/db/generated/`. Migrations in `migrations/`.
-- **Routes** (`cmd/server/router.go`): Public routes (auth, health, ws) + protected routes (require JWT) + daemon routes (unauthenticated, separate auth model).
+- **Entry points** (`cmd/`): `server` (HTTP API + WS), `multica` (CLI — auth, daemon, agent/issue/project/repo/runtime/skill commands, `ctrl` for multi-user instances), `migrate`
+- **Handlers** (`internal/handler/`): One file per domain (issue, comment, agent, auth, daemon, chat, group, inbox, skill, runtime, admin_*, etc.). Each handler holds `Queries`, `DB`, `Hub`, `Bus`, and `TaskService`.
+- **Real-time** (`internal/realtime/`): Hub manages WebSocket clients and broadcasts per workspace/user. Inbound WS messages are routed through `hub.InboundHandler` (`handler.HandleInboundWSMessage`).
+- **Events** (`internal/events/`): In-process event bus. Listeners in `cmd/server/*_listeners.go` turn domain events into inbox notifications, activity log entries, subscriber updates, and WS broadcasts. Event names live in `pkg/protocol/events.go`.
+- **Auth** (`internal/auth/` + `internal/middleware/`): JWT (HS256), personal access tokens, daemon tokens, optional CloudFront signed cookies. Middleware layers: `Auth`, `RequireAdmin`, `RequireWorkspaceMember`/`RequireWorkspaceRole`, `RequireGroupMember`, `DaemonAuth`.
+- **Task lifecycle** (`internal/service/task.go`): Orchestrates agent work — enqueue (issue assignment, comment mention, chat message, group message) → claim → start → complete/fail/cancel. Syncs issue and agent status, writes inbox/activity, posts the agent's result as a comment, and broadcasts WS events at each transition.
+- **Agent SDK** (`pkg/agent/`): Unified `Backend` interface — `Execute(prompt, ExecOptions) → Session{Messages, Result}`. Backends: OpenCode, OpenClaw, Hermes, Kimi. Each spawns its CLI and streams unified messages (text, thinking, tool-use, tool-result, status, error, log).
+- **Daemon** (`internal/daemon/`): Local agent runtime — detects available CLIs, registers runtimes per watched workspace, polls for tasks, heartbeats, scans provider usage, handles server-initiated ping and self-update. `execenv/` prepares an isolated work dir per task (repos are metadata only; the agent checks them out via `multica repo checkout`), `repocache/` caches clones, `usage/` parses provider usage.
+- **Storage / crypto** (`internal/storage/`, `internal/crypto/`): pluggable local or S3 attachment storage; API keys encrypted with `MULTICA_ENCRYPTION_KEY`.
+- **Logging** (`internal/logger/`): Structured logging via slog. `LOG_LEVEL` controls level (debug, info, warn, error).
+- **Database**: PostgreSQL 17 with pgvector (`pgvector/pgvector:pg17`). sqlc generates Go code from SQL in `pkg/db/queries/` → `pkg/db/generated/`. Migrations in `server/migrations/`.
+- **Routes** (`cmd/server/router.go`): public (auth, health, ws) + `/api/daemon/*` (daemon auth) + protected `/api/*` (JWT + workspace membership) + `/api/admin/*` (platform admin).
 
 ### Multi-tenancy
 
@@ -182,51 +189,55 @@ Assignees are polymorphic — can be a member or an agent. `assignee_type` + `as
 ## Commands
 
 ```bash
-# One-click setup & run
+# One-command dev (auto-setup env/deps/db/migrations, then start everything)
+make dev
+
+# Explicit setup & run
 make setup            # First-time: ensure shared DB, create app DB, migrate
 make start            # Start backend + frontend together
 make stop             # Stop app processes for the current checkout
+make db-up            # Start shared PostgreSQL (pgvector/pg17 image)
 make db-down          # Stop the shared PostgreSQL container
 
-# Frontend
+# Frontend (all commands go through Turborepo)
 pnpm install
 pnpm dev:web          # Next.js dev server (port 3000)
-pnpm build            # Build frontend
-pnpm typecheck        # TypeScript check
-pnpm lint             # ESLint via Next.js
-pnpm test             # TS tests (Vitest)
+pnpm dev:desktop      # Electron dev (electron-vite, HMR)
+pnpm build            # Build all frontend apps
+pnpm typecheck        # TypeScript check (all packages + apps)
+pnpm lint             # ESLint
+pnpm test             # TS tests (Vitest, all packages + apps)
+pnpm ui:add badge     # Add a shadcn component to packages/ui/components/ui/
 
 # Backend (Go)
-make dev              # Run Go server (port 8080)
+make server           # Run Go server only (port 8080)
 make daemon           # Run local daemon
-make build            # Build server + CLI binaries to server/bin/
+make build            # Build server + CLI + migrate binaries to server/bin/
 make cli ARGS="..."   # Run multica CLI (e.g. make cli ARGS="config")
 make test             # Go tests
 make sqlc             # Regenerate sqlc code after editing SQL in server/pkg/db/queries/
 make migrate-up       # Run database migrations
 make migrate-down     # Rollback migrations
 
+# Run a single TS test (any package with a test script)
+pnpm --filter @multica/core exec vitest run runtimes/version.test.ts
+pnpm --filter @multica/views exec vitest run auth/login-page.test.tsx
+pnpm --filter @multica/web exec vitest run app/\(auth\)/login/page.test.tsx
+
 # Run a single Go test
 cd server && go test ./internal/handler/ -run TestName
 
-# Run a single TS test
-pnpm --filter @multica/web exec vitest run src/path/to/file.test.ts
-
 # Run a single E2E test (requires backend + frontend running)
-pnpm exec playwright test e2e/tests/specific-test.spec.ts
+pnpm exec playwright test e2e/issues.spec.ts
 
-# Infrastructure
-make db-up            # Start shared PostgreSQL (pgvector/pg17 image)
-make db-down          # Stop shared PostgreSQL
+# Desktop build & package
+pnpm --filter @multica/desktop build      # Compile TS → JS (reads .env.production)
+pnpm --filter @multica/desktop package    # Package for the current platform
 ```
-
-### CI Requirements
-
-CI runs on Node 22 and Go 1.24 with a `pgvector/pgvector:pg17` PostgreSQL service. See `.github/workflows/ci.yml`.
 
 ### Worktree Support
 
-All checkouts share one PostgreSQL container. Isolation is at the database level — each worktree gets its own DB name and unique ports via `.env.worktree`. Main checkouts use `.env`.
+All checkouts share one PostgreSQL container. Isolation is at the database level — each worktree gets its own DB name and unique ports via `.env.worktree`. Main checkouts use `.env`. `make dev` auto-detects worktrees; for explicit control:
 
 ```bash
 make worktree-env       # Generate .env.worktree with unique DB/ports
@@ -234,10 +245,14 @@ make setup-worktree     # Setup using .env.worktree
 make start-worktree     # Start using .env.worktree
 ```
 
+### Deployment
+
+`.github/workflows/deploy.yml` deploys `main` to the Tencent host over SSH. Self-hosting uses `docker-compose.selfhost.yml` (postgres + backend with auto-migration + frontend); `docker-compose.deploy.yml` and `Dockerfile`/`Dockerfile.web` cover the deployed images. There is currently no CI workflow in this repository — run the checks below locally before pushing.
+
 ## Coding Rules
 
 - TypeScript strict mode is enabled; keep types explicit.
-- TypeScript in `apps/web` uses 2-space indentation, double quotes, and semicolons.
+- TypeScript uses 2-space indentation, double quotes, and semicolons.
 - Prefer PascalCase for React components, camelCase for hooks and helpers, and colocated test files such as `page.test.tsx`.
 - Go code follows standard Go conventions (gofmt, go vet). Use domain-oriented filenames like `issue.go` or `cmd_issue.go`.
 - Do not hand-edit generated code in `server/pkg/db/generated/`.
@@ -250,18 +265,31 @@ make start-worktree     # Start using .env.worktree
 
 ## UI/UX Rules
 
-- Prefer shadcn components over custom implementations. Install missing components via `npx shadcn add`.
-- **Feature-specific components** → `features/<domain>/components/` — issue icons, pickers, and other domain-bound UI live inside their feature module.
+- Prefer shadcn components over custom implementations. Install via `pnpm ui:add <component>` from the repo root — config lives in `packages/ui/components.json` and components use Base UI primitives (`@base-ui/react`), not Radix.
+- **Domain-bound components** → `packages/views/<domain>/components/`. Atomic, business-free components → `packages/ui/`.
 - Use shadcn design tokens for styling (e.g. `bg-primary`, `text-muted-foreground`, `text-destructive`). Avoid hardcoded color values (e.g. `text-red-500`, `bg-gray-100`).
-- Do not introduce extra state (useState, context, reducers) unless explicitly required by the design. Prefer zustand stores for shared state over React Context.
+- Shared styles live in `packages/ui/styles/` — don't duplicate scrollbar styling, keyframes, or base layer rules in app CSS.
+- Do not introduce extra state (useState, context, reducers) unless explicitly required by the design. Prefer zustand stores in `packages/core/` for shared state over React Context.
 - Pay close attention to **overflow** (truncate long text, scrollable containers), **alignment**, and **spacing** consistency.
+- If a component is identical between web and desktop, it belongs in a shared package — do not copy-paste between apps.
 - When unsure about interaction or state design, ask — the user will provide direction.
 
 ## Testing Rules
 
-- **TypeScript**: Vitest with Testing Library. Shared test setup lives in `apps/web/test/`. Mock external/third-party dependencies only.
-- **Go**: Standard `go test`. Tests should create their own fixture data in a test database.
-- End-to-end tests live in `e2e/*.spec.ts`; `make check` will start missing services automatically, while direct Playwright runs expect the app to already be running.
+Tests follow the code, not the app:
+
+| What you're testing | Where the test lives |
+|---|---|
+| Shared business logic (stores, queries, hooks) | `packages/core/*.test.ts` (Vitest, node env) |
+| Shared UI components (pages, forms, modals) | `packages/views/*.test.tsx` (Vitest, jsdom) |
+| Platform-specific wiring (cookies, redirects, searchParams) | `apps/web/*.test.tsx` or `apps/desktop/` |
+| End-to-end user flows | `e2e/*.spec.ts` (Playwright) |
+| Go handlers, services, CLI, daemon | `server/**/*_test.go` (`go test`) |
+
+- Never test shared component behavior from an app's test file. If a test needs `next/navigation` or `react-router-dom` mocks to exercise a `@multica/views` component, it is in the wrong place — move it to `packages/views/` and mock `@multica/core` instead.
+- Mock `@multica/core` stores with `vi.hoisted()` + `Object.assign(selectorFn, { getState })` (zustand stores are callable and have `.getState()`). Mock `@multica/core/api` for API calls.
+- Go tests create their own fixture data in a test database.
+- `make check` starts missing services automatically; direct Playwright runs expect the app to already be running.
 - Add or update tests whenever you change handlers, CLI commands, daemon behavior, or SQL-backed flows.
 
 ## Commit & Pull Request Rules
@@ -288,7 +316,7 @@ Run verification only when the user explicitly asks for it.
 For targeted checks when requested:
 ```bash
 pnpm typecheck        # TypeScript type errors only
-pnpm test             # TS unit tests only (Vitest)
+pnpm test             # TS unit tests only (Vitest, all packages)
 make test             # Go tests only
 pnpm exec playwright test   # E2E only (requires backend + frontend running)
 ```
