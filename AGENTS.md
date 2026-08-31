@@ -344,16 +344,6 @@ This runs all checks in sequence:
 
 **Quick iteration:** If you know only TypeScript or Go is affected, run individual checks first for faster feedback, then finish with a full `make check` before marking work complete.
 
-## CLI Release
-
-A CLI release must accompany every production deployment.
-
-1. Create a tag on `main`: `git tag v0.x.x`
-2. Push the tag: `git push origin v0.x.x`
-3. Release automation runs Go tests, builds multi-platform binaries via GoReleaser, and publishes to GitHub Releases + the Homebrew tap.
-
-Bump the patch version each release unless a specific version is requested.
-
 ## E2E Test Patterns
 
 E2E tests should be self-contained. Use the `TestApiClient` fixture for data setup/teardown:
